@@ -1,4 +1,4 @@
-FROM rayproject/ray:2.49.2-py312-cu126
+FROM rayproject/ray:2.55.1-py312-cu126
 SHELL ["/bin/bash", "-c"]
 
 USER root
