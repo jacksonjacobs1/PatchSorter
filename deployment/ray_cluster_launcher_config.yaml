@@ -1,0 +1,183 @@
+# =============================================================================
+# Ray cluster launcher: PatchSorter on AWS EC2 (Ubuntu)
+#
+#   head node   -> ps (Ray head)   + citus sidecar = Citus COORDINATOR,
+#                                                      also holds shards
+#   worker node -> ps (Ray worker) + citus sidecar = Citus WORKER
+#
+#   ps    : run by Ray's docker block, image pulled from Docker Hub
+#   citus : run on each host with `docker compose up citus`
+#           (deployment/docker-compose.yaml, pre-built image), by
+#           deployment/init_node.sh from initialization_commands
+#
+# Run from PatchSorter/deployment/ (file_mounts paths are relative to it):
+#   cd PatchSorter/deployment && ray up ray_cluster_launcher_config.yaml
+#
+# WHAT TO FILL IN: everything is in the "YOUR SETTINGS" section right below,
+# except the PatchSorter start command near the end of the file
+# (head_start_ray_commands). Values marked <...> are placeholders.
+# =============================================================================
+
+# If you rename the cluster, also update "patchsorter-cluster" in the
+# /tmp/ray_tmp_mount/patchsorter-cluster/... paths further down.
+cluster_name: patchsorter-cluster
+
+# ======================== YOUR SETTINGS ======================================
+
+provider:
+    type: aws
+    region: us-east-1
+    # An existing group in the subnet's VPC, or a new name for Ray to create.
+    # A group Ray creates allows all traffic between members (Ray + Citus
+    # ports) plus SSH. When EFS is enabled, the mount targets of both EFS
+    # file systems must allow TCP 2049 from this group.
+    security_group:
+        GroupName: patchsorter-sg-jjaco34
+    # `ray down` stops (not terminates) instances, so each node's Citus data
+    # and private IP survive a restart.
+    cache_stopped_nodes: True
+    use_internal_ips: False
+
+# Set subnet, instance type, AMI and disk on the head node only; the
+# workers reuse them through the YAML anchors (&name) and aliases (*name).
+available_node_types:
+    head_node:
+        resources:
+            cpu: 4
+            GPU: 1
+        node_config:
+            SubnetIds:
+                - &subnet subnet-05a18530c03cbfccf
+            # GPU; 32 GiB RAM covers the 12 GiB shm
+            InstanceType: &instance_type g4dn.2xlarge
+            # "AWS Deep Learning Base OSS Nvidia Driver GPU AMI (Ubuntu 22.04)"
+            # in us-east-1. The AMI must include Docker, the Docker Compose
+            # plugin and the NVIDIA container toolkit.
+            ImageId: &ami ami-0a654363d2b9a01db
+            BlockDeviceMappings: &disk
+                - DeviceName: /dev/sda1  # Ubuntu root device
+                  Ebs:
+                      VolumeSize: 150
+                      VolumeType: gp3
+
+    worker_nodes:
+        resources:
+            cpu: 4
+            GPU: 1
+        # Fixed-size cluster: keep min_workers == max_workers, and the
+        # top-level max_workers below equal to them.
+        min_workers: 2
+        max_workers: 2
+        node_config:
+            SubnetIds:
+                - *subnet
+            InstanceType: *instance_type
+            ImageId: *ami
+            BlockDeviceMappings: *disk
+
+        # Worker version of the host setup (overrides the top-level
+        # initialization_commands). Ray sets $RAY_HEAD_IP for it.
+        initialization_commands:
+            - bash /tmp/ray_tmp_mount/patchsorter-cluster/deployment/init_node.sh worker
+
+max_workers: 2
+
+# The ps service from docker-compose.yaml, run by Ray. Ray uses host
+# networking, so there's no ps_net: ps reaches its local citus through the
+# port citus publishes on the host (CITUS_HEAD_PORT), and the app listens on
+# 5000 / 5173 / 8265 directly on the host instead of SERVER_PORT etc.
+docker:
+    image: "rayproject/ray:2.55.1-py312-cu126"   # TODO: Replace with the custom patchsorter image once hosted
+    container_name: "ps"
+    pull_before_run: True
+    run_options:
+        - --ulimit nofile=65536:65536
+        - --gpus all                          # compose: deploy...capabilities: [gpu]
+        - --shm-size=12g                      # compose: shm_size: '12gb'
+        # compose: environment: (deployment/.env, where Ray syncs ./ on each host)
+        - --env-file /tmp/ray_tmp_mount/patchsorter-cluster/deployment/.env
+        # The .env values point at the `citus` service on ps_net, which doesn't
+        # exist here. -e overrides --env-file. Keep the port equal to
+        # CITUS_HEAD_PORT in .env (citus's published host port).
+        - -e CITUS_LOCAL_HOST=127.0.0.1
+        - -e CITUS_LOCAL_PORT=5438
+        # compose: nas_read / nas_write. The EFS mounts in init_node.sh are
+        # disabled for now, so these are local folders on each node and are
+        # NOT shared between nodes (like compose's named volumes).
+        - -v /mnt/nas_read:/opt/PatchSorter/mounts/nas_read
+        - -v /mnt/nas_write:/opt/PatchSorter/mounts/nas_write
+
+# deployment/.env (the same file docker compose reads) must have:
+#   * no comments on the same line as a value: `docker run --env-file`
+#     would make the comment part of the value. Put comments on their own line.
+#   * these extra cluster-only lines (compose ignores them), needed only
+#     once the EFS mounts in init_node.sh are re-enabled:
+#       AWS_REGION=us-east-1                    (must match provider.region)
+#       NAS_READ_EFS_ID=<efs-file-system-id>    (mounted at /mnt/nas_read)
+#       NAS_READ_EFS_PATH=/                     (optional: directory inside it)
+#       NAS_WRITE_EFS_ID=<efs-file-system-id>   (mounted at /mnt/nas_write)
+#       NAS_WRITE_EFS_PATH=/                    (optional: directory inside it)
+# On the cluster, CITUS_HEAD_HOST, CITUS_LOCAL_HOST and CITUS_LOCAL_PORT are
+# overridden in this file, so their .env values only matter for local
+# docker compose.
+
+# ============ Below here normally doesn't need changes =======================
+
+upscaling_speed: 1.0
+idle_timeout_minutes: 5   # ignored while min_workers == max_workers
+
+# No KeyName / ssh_private_key: Ray creates an EC2 key pair on the first
+# `ray up` and saves the private key in ~/.ssh/ on your machine. Keep that
+# file; without it you can't SSH into the nodes.
+auth:
+    ssh_user: ubuntu
+
+head_node_type: head_node
+
+# Syncs deployment/ (compose file, init_node.sh, .env)
+# to /tmp/ray_tmp_mount/patchsorter-cluster/deployment/ on each host, and to
+# /deployment inside ps.
+file_mounts: {
+    "/deployment/": "./",
+}
+
+cluster_synced_files: []
+file_mounts_sync_continuously: False
+
+rsync_exclude:
+    - "**/.git"
+    - "**/.git/**"
+
+# Host setup, run on the EC2 host before Ray starts ps: starts
+# the citus service from docker-compose.yaml and sets up its Citus role.
+# See deployment/init_node.sh. Workers use their own list (worker_nodes above).
+initialization_commands:
+    - bash /tmp/ray_tmp_mount/patchsorter-cluster/deployment/init_node.sh head
+
+# These run inside ps.
+setup_commands: []
+
+# The autoscaler runs in ps on the head and needs boto3 for AWS.
+# Drop this if the image already includes it.
+head_setup_commands:
+    - pip install -q boto3
+
+worker_setup_commands: []
+
+# CITUS_HEAD_HOST is set to the head's private IP so Ray tasks on any node
+# can reach the coordinator.
+head_start_ray_commands:
+    - ray stop
+    - >-
+      export CITUS_HEAD_HOST=$(python -c "import ray; print(ray.util.get_node_ip_address())") &&
+      ray start --head --port=6379 --object-manager-port=8076
+      --autoscaling-config=~/ray_bootstrap_config.yaml --dashboard-host=0.0.0.0
+    # TO FILL IN: Ray replaces the image's CMD, so start the PatchSorter
+    # server/UI here (each command is a separate shell, hence the repeated export):
+    # - export CITUS_HEAD_HOST=$(python -c "import ray; print(ray.util.get_node_ip_address())") && nohup <command from the Dockerfile's CMD> > /tmp/patchsorter.log 2>&1 &
+
+worker_start_ray_commands:
+    - ray stop
+    - >-
+      export CITUS_HEAD_HOST=$RAY_HEAD_IP &&
+      ray start --address=$RAY_HEAD_IP:6379 --object-manager-port=8076
