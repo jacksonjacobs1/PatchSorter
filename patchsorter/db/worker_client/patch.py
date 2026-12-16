@@ -5,7 +5,7 @@ from typing import Any, Dict, Generator, List, Tuple
 from sqlalchemy import text, table, column, select, func, exists, union_all, case
 from sqlalchemy.orm import Session
 
-from patchsorter.db.head_client.models import build_table_name, build_pred_table_name, patch_model
+from patchsorter.db.head_client.models import build_table_name, build_pred_table_name, build_priority_table_name, patch_model
 from patchsorter.config.constants import PredPatchSuffix, UNASSIGNED_CLASS_ID
 
 
@@ -40,6 +40,12 @@ class WorkerPatchStore:
     # Patch reads                                                          #
     # ------------------------------------------------------------------ #
 
+    def get_colocated_priority_shard_id(self, patch_shard_id: int) -> int:
+        """Return the patch_priority shard ID colocated with a patch shard."""
+        return self._colocated_shard_id(
+            patch_shard_id, build_priority_table_name(self.project_id)
+        )
+
     def get_colocated_pred_shard_id(self, patch_shard_id: int) -> int:
         """Return the pred_patch_latest shard ID colocated with a patch shard.
 
@@ -57,6 +63,9 @@ class WorkerPatchStore:
         Raises:
             ValueError: If no colocated pred_patch_latest shard is found.
         """
+        return self._colocated_shard_id(patch_shard_id, self._pred_table_latest)
+
+    def _colocated_shard_id(self, patch_shard_id: int, target_table: str) -> int:
         row = self._session.execute(
             text(
                 "SELECT s2.shardid AS pred_shard_id "
@@ -69,13 +78,13 @@ class WorkerPatchStore:
             ),
             {
                 "patch_table": self._patch_table,
-                "pred_table": self._pred_table_latest,
+                "pred_table": target_table,
                 "patch_shard_id": patch_shard_id,
             },
         ).mappings().one_or_none()
         if row is None:
             raise ValueError(
-                f"No colocated pred_patch_latest shard found for patch shard {patch_shard_id}"
+                f"No colocated {target_table} shard found for patch shard {patch_shard_id}"
             )
         return row["pred_shard_id"]
 
@@ -273,8 +282,20 @@ class WorkerPatchStore:
         selects = []
         for shard_id in shard_ids:
             shard_table = table(build_table_name(self.project_id, shard_id), *(column(name) for name in col_names))
+            prio_table = table(
+                build_priority_table_name(self.project_id, self.get_colocated_priority_shard_id(shard_id)),
+                column("patch_id"),
+                column("train_priority"),
+            )
             selects.append(
-                select(*shard_table.c, func.floor(shard_table.c.train_priority).label("times_seen"))
+                select(
+                    *shard_table.c,
+                    prio_table.c.train_priority,
+                    func.floor(prio_table.c.train_priority).label("times_seen"),
+                )
+                .select_from(
+                    shard_table.outerjoin(prio_table, prio_table.c.patch_id == shard_table.c.patch_id)
+                )
                 .where(shard_table.c.label_class_id > UNASSIGNED_CLASS_ID)
             )
         combined = union_all(*selects).cte("combined")

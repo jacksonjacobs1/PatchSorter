@@ -70,7 +70,7 @@ def seeded_project(
     - project_id=1 "Test Project"
     - label classes: "Tumor" (#FF0000), "Normal" (#00FF00)
     - one image
-    - five patches (bulk_insert)
+    - five patches (copy_insert)
     - five predictions (upsert_predictions) for the five patches
 
     Yields a dict with keys:
@@ -142,7 +142,7 @@ def seeded_project(
         )
 
         patch_store = PatchStore(1, session)
-        patch_store.bulk_insert(
+        patch_store.copy_insert(
             [
                 (
                     uuid.uuid4(),

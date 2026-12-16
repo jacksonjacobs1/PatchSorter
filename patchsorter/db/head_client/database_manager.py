@@ -1,19 +1,30 @@
+import logging
+import time
+
+import psycopg
 from sqlalchemy import select
 from sqlalchemy.schema import CreateIndex, CreateTable
 
 from patchsorter.db.utils import SessionManager
-from patchsorter.db.head_client.models import LABEL_CLASS_ID_FUNCTION_SQL, LABEL_CLASS_ID_TRIGGER_STATEMENTS, Base, Project, all_project_models, build_table_name, build_pred_table_name
+from patchsorter.db.head_client.models import LABEL_CLASS_ID_FUNCTION_SQL, LABEL_CLASS_ID_TRIGGER_STATEMENTS, Base, Project, all_project_models, build_table_name, build_pred_table_name, build_priority_table_name
 from patchsorter.db.head_client.patch import PatchStore
 from patchsorter.db.head_client.confusion_matrix import ConfusionMatrixStore
 from patchsorter.config.constants import PredPatchSuffix
 from patchsorter.db.head_client.project import ProjectStore
 from patchsorter.utils.fsmanager import NASWriteStore
+logger = logging.getLogger(__name__)
+
+_ROTATION_MAX_ATTEMPTS = 5
+_ROTATION_LOCK_TIMEOUT = "30s"
+_ROTATION_BACKOFF_S = 1.0
+
 # Clear per-project model caches so they are not in Base.metadata
 # when create_all() runs.  Project tables must only be created by
 # setup_project().
 from patchsorter.db.head_client.models import (
     _cm_cache,
     _patch_cache,
+    _patch_priority_cache,
     _pred_patch_last_cache,
     _pred_patch_latest_cache,
 )
@@ -64,6 +75,9 @@ class DatabaseManager:
         for key in list(_patch_cache):
             del Base.metadata.tables[build_table_name(key)]
         _patch_cache.clear()
+        for key in list(_patch_priority_cache):
+            del Base.metadata.tables[build_priority_table_name(key)]
+        _patch_priority_cache.clear()
         for key in list(_pred_patch_latest_cache):
             del Base.metadata.tables[build_pred_table_name(key, PredPatchSuffix.LATEST)]
             del Base.metadata.tables[build_pred_table_name(key, PredPatchSuffix.LAST)]
@@ -166,13 +180,26 @@ class DatabaseManager:
         last_table   = build_pred_table_name(n, PredPatchSuffix.LAST)
         latest_table = build_pred_table_name(n, PredPatchSuffix.LATEST)
         tmp_table    = f"project{n}_pred_patch_tmp"
-        with self.sm.get_connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(f"TRUNCATE TABLE {last_table};")
-                cur.execute(f"ALTER TABLE {last_table} RENAME TO {tmp_table};")
-                cur.execute(f"ALTER TABLE {latest_table} RENAME TO {last_table};")
-                cur.execute(f"ALTER TABLE {tmp_table} RENAME TO {latest_table};")
-            conn.commit()
+        for attempt in range(1, _ROTATION_MAX_ATTEMPTS + 1):
+            try:
+                with self.sm.get_connection() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(f"SET LOCAL lock_timeout = '{_ROTATION_LOCK_TIMEOUT}';")
+                        cur.execute(f"TRUNCATE TABLE {last_table};")
+                        cur.execute(f"ALTER TABLE {last_table} RENAME TO {tmp_table};")
+                        cur.execute(f"ALTER TABLE {latest_table} RENAME TO {last_table};")
+                        cur.execute(f"ALTER TABLE {tmp_table} RENAME TO {latest_table};")
+                    conn.commit()
+                return
+            except (psycopg.errors.DeadlockDetected, psycopg.errors.LockNotAvailable) as exc:
+                # The whole rotation is one transaction, so a failure rolls back completely.
+                if attempt == _ROTATION_MAX_ATTEMPTS:
+                    raise
+                logger.warning(
+                    "pred_patch rotation for project %s hit %s (attempt %d/%d); retrying",
+                    n, type(exc).__name__, attempt, _ROTATION_MAX_ATTEMPTS,
+                )
+                time.sleep(_ROTATION_BACKOFF_S * attempt)
 
     def create_project_tables(self, project_id: int, conn) -> None:
         """Create and distribute the per-project tables for *project_id*.
@@ -197,6 +224,7 @@ class DatabaseManager:
         patch_tbl = build_table_name(n)
         distribution = [
             f"SELECT create_distributed_table('{patch_tbl}', 'patch_id');",
+            f"SELECT create_distributed_table('{build_priority_table_name(n)}', 'patch_id', colocate_with => '{patch_tbl}');",
             f"SELECT create_distributed_table('{build_pred_table_name(n, PredPatchSuffix.LATEST)}', 'patch_id', colocate_with => '{patch_tbl}');",
             f"SELECT create_distributed_table('{build_pred_table_name(n, PredPatchSuffix.LAST)}', 'patch_id', colocate_with => '{patch_tbl}');",
             *[

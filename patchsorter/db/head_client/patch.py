@@ -9,7 +9,7 @@ import numpy as np
 
 from patchsorter.config.constants import PredPatchSuffix
 from patchsorter.db.utils import build_local_node_shards_query, build_local_worker_shards_query
-from patchsorter.db.head_client.models import build_table_name, build_pred_table_name, patch_model
+from patchsorter.db.head_client.models import build_table_name, build_pred_table_name, build_priority_table_name, patch_model
 
 
 class PatchStore:
@@ -69,106 +69,6 @@ class PatchStore:
         query = build_local_worker_shards_query(self.table_name, num_workers, worker_rank, group_id)
         rows = self._session.execute(query).fetchall()
         return [r.shard_id for r in rows]
-
-    def insert(
-        self,
-        patch_uid: int,
-        label_class_id: int,
-        image_id: int,
-        downsample_factor: float,
-        patch_image: bytes,
-        centroid_x: Optional[float] = None,
-        centroid_y: Optional[float] = None,
-        polygon: Optional[str] = None,
-    ) -> int:
-        """Insert a single patch and return the generated ``patch_id``.
-
-        Args:
-            patch_uid: External integer identifier for the patch.
-            label_class_id: Ground-truth label class for the patch.
-            image_id: Foreign key to the parent image.
-            downsample_factor: Factor (>1) at which the patch was downsampled
-                from the base magnification of the underlying image.
-            patch_image: Raw image bytes (JPEG/PNG/etc.).
-            centroid_x: Optional X pixel coordinate of the patch centroid at
-                base magnification.
-            centroid_y: Optional Y pixel coordinate of the patch centroid at
-                base magnification.
-            polygon: Optional WKT string of the source polygon geometry.  When
-                provided it is stored via ``ST_GeomFromText``.
-
-        Returns:
-            The ``patch_id`` assigned by the database.
-        """
-        row = self._session.execute(
-            text(
-                f"""
-                INSERT INTO {self.table_name}
-                    (patch_uid, label_class_id, image_id, downsample_factor, centroid_x, centroid_y, polygon, patch_image)
-                VALUES (:patch_uid, :label_class_id, :image_id, :downsample_factor, :centroid_x, :centroid_y,
-                        ST_GeomFromText(:polygon),
-                        :patch_image)
-                RETURNING patch_id
-                """
-            ),
-            {
-                "patch_uid": patch_uid,
-                "label_class_id": label_class_id,
-                "image_id": image_id,
-                "downsample_factor": downsample_factor,
-                "centroid_x": centroid_x,
-                "centroid_y": centroid_y,
-                "polygon": polygon,
-                "patch_image": patch_image,
-            },
-        ).mappings().one()
-        return row["patch_id"]
-
-    def bulk_insert(self, records: List[tuple]) -> int:
-        """Insert multiple patches in a single round-trip.
-
-        Each element of *records* must be a tuple of::
-
-            (patch_uid, label_class_id, image_id, downsample_factor, centroid_x, centroid_y, polygon_wkt_or_none, patch_image)
-
-        Args:
-            records: List of 8-tuples describing the patches to insert.
-
-        Returns:
-            The number of rows inserted (equal to ``len(records)``).
-        """
-        if not records:
-            return 0
-        placeholders = ", ".join(
-            [
-                f"(:patch_uid_{i}, :label_class_id_{i}, :image_id_{i}, :downsample_factor_{i}, :centroid_x_{i}, :centroid_y_{i}, "
-                f"ST_GeomFromText(:polygon_{i}), "
-                f":patch_image_{i})"
-                for i in range(len(records))
-            ]
-        )
-        params: Dict[str, Any] = {}
-        for i, (pu, lc, im, df, cx, cy, poly, pi) in enumerate(records):
-            params[f"patch_uid_{i}"] = pu
-            params[f"label_class_id_{i}"] = lc
-            params[f"image_id_{i}"] = im
-            params[f"downsample_factor_{i}"] = df
-            params[f"centroid_x_{i}"] = cx
-            params[f"centroid_y_{i}"] = cy
-            params[f"polygon_{i}"] = poly
-            params[f"patch_image_{i}"] = pi
-
-        self._session.execute(
-            text(
-                f"""
-                INSERT INTO {self.table_name}
-                    (patch_uid, label_class_id, image_id, downsample_factor, centroid_x, centroid_y, polygon, patch_image)
-                VALUES {placeholders}
-                """
-            ),
-            params,
-        )
-        return len(records)
 
     def copy_insert(self, records: List[tuple]) -> int:
         """Insert multiple patches via the psycopg COPY protocol.
@@ -318,7 +218,9 @@ class PatchStore:
         return result.rowcount
 
     def update_train_priority(self, updates: List[Tuple[int, float]]) -> int:
-        """Batch-update the ``train_priority`` column for a set of patches.
+        """Batch-upsert ``train_priority`` into the colocated patch_priority table.
+
+        Kept off the patch table so the patch-shard CM trigger never fires.
 
         Writes through the logical distributed table, so Citus routes each
         row to its owning shard via the ``patch_id`` distribution column —
@@ -328,14 +230,15 @@ class PatchStore:
             updates: List of ``(patch_id, train_priority)`` tuples.
 
         Returns:
-            Number of rows updated.
+            Number of rows written.
         """
         if not updates:
             return 0
         self._session.execute(
             text(
-                f"UPDATE {self.table_name} SET train_priority = :train_priority"
-                f" WHERE patch_id = :patch_id"
+                f"INSERT INTO {build_priority_table_name(self.project_id)} (patch_id, train_priority)"
+                f" VALUES (:patch_id, :train_priority)"
+                f" ON CONFLICT (patch_id) DO UPDATE SET train_priority = EXCLUDED.train_priority"
             ),
             [{"patch_id": pid, "train_priority": priority} for pid, priority in updates],
         )

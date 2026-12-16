@@ -6,7 +6,7 @@ from pathlib import Path
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from patchsorter.db.head_client.models import Image, build_table_name, build_pred_table_name
+from patchsorter.db.head_client.models import Image, build_table_name, build_pred_table_name, build_priority_table_name
 
 from patchsorter.config.constants import PredPatchSuffix, UNASSIGNED_CLASS_ID
 
@@ -179,6 +179,18 @@ class ImageStore:
                 ),
                 {"image_id": image_id},
             )
+        # Remove priority rows (no FKs between distributed tables).
+        self._session.execute(
+            text(
+                f"""
+                DELETE FROM {build_priority_table_name(n)}
+                WHERE patch_id IN (
+                    SELECT patch_id FROM {build_table_name(n)} WHERE image_id = :image_id
+                )
+                """
+            ),
+            {"image_id": image_id},
+        )
         # Step 4: delete patches.
         self._session.execute(
             text(f"DELETE FROM {build_table_name(n)} WHERE image_id = :image_id"),
