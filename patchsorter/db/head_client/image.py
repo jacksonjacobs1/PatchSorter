@@ -6,7 +6,7 @@ from pathlib import Path
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from patchsorter.db.head_client.models import Image, build_table_name, build_pred_table_name
+from patchsorter.db.head_client.models import Image, build_table_name, build_pred_table_name, build_priority_table_name
 
 from patchsorter.config.constants import PredPatchSuffix, UNASSIGNED_CLASS_ID
 
@@ -144,14 +144,16 @@ class ImageStore:
 
         1. Reset all ``label_class_id`` values on the project's patches for
            this image to ``UNASSIGNED_CLASS_ID`` (the reserved "Unlabeled" class).
-        2. Delete predictions from ``project{N}_pred_patch_latest`` whose
-           ``patch_id`` belongs to this image.
-        3. Delete predictions from ``project{N}_pred_patch_last`` for the same
+        2. Delete priority rows from ``project{N}_patch_priority`` for the same
            set of patches.
-        4. Delete all patches from ``project{N}_patch`` for this image.
-        5. Delete the ``image`` row.
+        3. Delete predictions from ``project{N}_pred_patch_latest`` whose
+           ``patch_id`` belongs to this image.
+        4. Delete predictions from ``project{N}_pred_patch_last`` for the same
+           set of patches.
+        5. Delete all patches from ``project{N}_patch`` for this image.
+        6. Delete the ``image`` row.
 
-        Steps 1–4 must complete before step 5.
+        Steps 1–5 must complete before step 6.
 
         Args:
             image_id: The integer ID of the image to delete.
@@ -166,7 +168,14 @@ class ImageStore:
             ),
             {"image_id": image_id},
         )
-        # Step 2 & 3: remove predictions.
+        # Step 2: delete priority rows for affected patches.
+        self._session.execute(
+            text(
+                f"DELETE FROM {build_priority_table_name(n)} WHERE patch_id IN (SELECT patch_id FROM {build_table_name(n)} WHERE image_id = :image_id)"
+            ),
+            {"image_id": image_id},
+        )
+        # Step 3 & 4: remove predictions.
         for tbl in (build_pred_table_name(n, PredPatchSuffix.LATEST), build_pred_table_name(n, PredPatchSuffix.LAST)):
             self._session.execute(
                 text(
@@ -179,12 +188,12 @@ class ImageStore:
                 ),
                 {"image_id": image_id},
             )
-        # Step 4: delete patches.
+        # Step 5: delete patches.
         self._session.execute(
             text(f"DELETE FROM {build_table_name(n)} WHERE image_id = :image_id"),
             {"image_id": image_id},
         )
-        # Step 5: delete the image row.
+        # Step 6: delete the image row.
         self._session.execute(
             text("DELETE FROM image WHERE image_id = :image_id"),
             {"image_id": image_id},
