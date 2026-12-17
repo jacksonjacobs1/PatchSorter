@@ -1,6 +1,7 @@
 name: ${COMPOSE_PROJECT_NAME}
 services:
   citus:
+    image: citusdata/citus:14.0 # TODO: Replace once the custom image with postgis is hosted.
     build:
       context: .
       dockerfile: Dockerfile.citus-postgis

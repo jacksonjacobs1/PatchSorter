@@ -36,7 +36,7 @@ provider:
     # `ray down` stops (not terminates) instances, so each node's Citus data
     # and private IP survive a restart.
     cache_stopped_nodes: True
-    use_internal_ips: False
+    use_internal_ips: True
 
 # Set subnet, instance type, AMI and disk on the head node only; the
 # workers reuse them through the YAML anchors (&name) and aliases (*name).
@@ -46,8 +46,8 @@ available_node_types:
             cpu: 4
             GPU: 1
         node_config:
-            SubnetIds:
-                - &subnet subnet-05a18530c03cbfccf
+            # SubnetIds:
+                # - &subnet subnet-05a18530c03cbfccf
             # GPU; 32 GiB RAM covers the 12 GiB shm
             InstanceType: &instance_type g4dn.2xlarge
             # "AWS Deep Learning Base OSS Nvidia Driver GPU AMI (Ubuntu 22.04)"
@@ -69,8 +69,8 @@ available_node_types:
         min_workers: 2
         max_workers: 2
         node_config:
-            SubnetIds:
-                - *subnet
+            # SubnetIds:
+            #     - *subnet
             InstanceType: *instance_type
             ImageId: *ami
             BlockDeviceMappings: *disk
@@ -138,7 +138,7 @@ head_node_type: head_node
 # to /tmp/ray_tmp_mount/patchsorter-cluster/deployment/ on each host, and to
 # /deployment inside ps.
 file_mounts: {
-    "/deployment/": "./",
+    "/deployment/": "deployment/",
 }
 
 cluster_synced_files: []
@@ -147,6 +147,8 @@ file_mounts_sync_continuously: False
 rsync_exclude:
     - "**/.git"
     - "**/.git/**"
+    - ".venv/"
+    - ".venv/**"
 
 # Host setup, run on the EC2 host before Ray starts ps: starts
 # the citus service from docker-compose.yaml and sets up its Citus role.

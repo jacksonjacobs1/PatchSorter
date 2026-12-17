@@ -1,0 +1,32 @@
+# syntax=docker/sandbox-kit:3
+schemaVersion: "3"
+kind: mixin
+displayName: Ray 2.55.1 + AWS Environment
+description: Installs AWS CLI v2, uv, Python 3.12 venv with Ray 2.55.1 + boto3, and EmoryLabAdmin profile
+
+build: |
+  FROM scratch
+
+capabilities:
+  - type: com.docker.sandbox/network-policy@1
+    config:
+      runtime:
+        allow:
+          - "**"
+  - type: com.docker.sandbox/lifecycle@1
+    config:
+      install:
+        - user: agent
+          command: |
+            set -eu
+            curl -fsSL https://awscli.amazonaws.com/v2/install.sh | bash -s -- --skip-signature-verification
+            curl -LsSf https://astral.sh/uv/install.sh | sh
+            ~/.local/bin/uv venv ~/.venv --python 3.12
+            ~/.local/bin/uv pip install --python ~/.venv/bin/python "ray==2.55.1" "boto3"
+      startup:
+        - user: "0"
+          command: |
+            set -eu
+            apt-get update && apt-get install -y rsync
+            grep -q 'VIRTUAL_ENV=/home/agent/.venv' /etc/sandbox-persistent.sh 2>/dev/null || \
+              printf '\nexport VIRTUAL_ENV=/home/agent/.venv\nexport PATH="/home/agent/.venv/bin:/home/agent/.local/bin:$PATH"\nexport AWS_PROFILE=EmoryLabAdmin-136990331731\n' >> /etc/sandbox-persistent.sh
