@@ -142,7 +142,7 @@ def seeded_project(
         )
 
         patch_store = PatchStore(1, session)
-        patch_store.bulk_insert(
+        patch_store.copy_insert(
             [
                 (
                     uuid.uuid4(),

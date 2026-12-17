@@ -25,6 +25,14 @@ def build_table_name(project_id: int, shard: int | None = None) -> str:
     return tbl
 
 
+def build_priority_table_name(project_id: int, shard: int | None = None) -> str:
+    """Return the patch_priority table name for the given project and optional shard."""
+    tbl = f"project{project_id}_patch_priority"
+    if shard is not None:
+        tbl = f"{tbl}_{shard}"
+    return tbl
+
+
 def build_pred_table_name(
     project_id: int, suffix: PredPatchSuffix, shard: int | None = None
 ) -> str:
@@ -197,6 +205,7 @@ class Log(Base):
 # ---------------------------------------------------------------------------
 
 _patch_cache: Dict[int, type] = {}
+_patch_priority_cache: Dict[int, type] = {}
 _pred_patch_latest_cache: Dict[int, type] = {}
 _pred_patch_last_cache: Dict[int, type] = {}
 _cm_cache: Dict[Tuple[int, int], type] = {}
@@ -213,11 +222,6 @@ def patch_model(project_id: int) -> type:
                 "__tablename__": tbl_name,
                 "__table_args__": (
                     Index(
-                        f"idx_{tbl_name}_train_priority_positive",
-                        "train_priority",
-                        postgresql_where=text("train_priority > 0"),
-                    ),
-                    Index(
                         f"idx_{tbl_name}_gt_label_positive",
                         "label_class_id",
                         postgresql_where=text("label_class_id > 0"),
@@ -232,10 +236,37 @@ def patch_model(project_id: int) -> type:
                 "centroid_y":        Column(Float),
                 "polygon":           Column(Geometry("POLYGON")),
                 "patch_image":       Column(LargeBinary, nullable=False),
-                "train_priority":    Column(Float, nullable=True),
             },
         )
     return _patch_cache[project_id]
+
+
+def patch_priority_model(project_id: int) -> type:
+    """Return the ORM model class for ``project{N}_patch_priority``.
+
+    Trigger-free table colocated with the patch table, seeded with one row per
+    patch at extraction. A NULL ``train_priority`` (or missing row) means the
+    patch has never been scored.
+    """
+    if project_id not in _patch_priority_cache:
+        tbl_name = build_priority_table_name(project_id)
+        _patch_priority_cache[project_id] = type(
+            f"PatchPriority{project_id}",
+            (Base,),
+            {
+                "__tablename__": tbl_name,
+                "__table_args__": (
+                    Index(
+                        f"idx_{tbl_name}_train_priority_positive",
+                        "train_priority",
+                        postgresql_where=text("train_priority > 0"),
+                    ),
+                ),
+                "patch_id":       Column(BigInteger, primary_key=True, autoincrement=False),
+                "train_priority": Column(Float, nullable=True),
+            },
+        )
+    return _patch_priority_cache[project_id]
 
 
 def pred_patch_model(project_id: int, suffix: str) -> type:
@@ -310,6 +341,7 @@ def all_project_models(project_id: int) -> list:
     """Return all ORM model classes for the given project, in creation order."""
     return [
         patch_model(project_id),
+        patch_priority_model(project_id),
         pred_patch_model(project_id, PredPatchSuffix.LATEST),
         pred_patch_model(project_id, PredPatchSuffix.LAST),
         *[confusion_matrix_model(project_id, lvl) for lvl in range(8, 13)],

@@ -17,6 +17,7 @@ from sqlalchemy import text
 
 from patchsorter.config.constants import UNASSIGNED_CLASS_ID
 from patchsorter.db.head_client import ImageStore, LabelClassStore, PatchStore
+from patchsorter.db.worker_client.patch import WorkerPatchStore
 from patchsorter.dl import datasets
 from patchsorter.dl.datasets import GT_SCORE_IN_MEMORY_DECAY, CandidatePool
 from patchsorter.dl.scoring import ScoreWriter
@@ -53,9 +54,16 @@ def seeded(test_db, _project1_tables, monkeypatch) -> Dict[str, Any]:
         # The test cluster has no Citus workers, so project1_patch is a plain table with no
         # physical shards. A view named like a shard stands in for the single local shard.
         s.execute(text(f"CREATE VIEW project1_patch_{FAKE_SHARD_ID} AS SELECT * FROM project1_patch"))
+        # Likewise for the colocated patch_priority table.
+        s.execute(text(f"CREATE VIEW project1_patch_priority_{FAKE_SHARD_ID} AS SELECT * FROM project1_patch_priority"))
 
     by_uid = {r.patch_uid: r.patch_id for r in rows}
     monkeypatch.setattr(datasets.worker_client, "get_client", lambda: test_db)
+    monkeypatch.setattr(
+        WorkerPatchStore,
+        "get_colocated_priority_shard_id",
+        lambda self, _shard_id: FAKE_SHARD_ID,
+    )
 
     yield {
         "sm": test_db,
@@ -66,7 +74,8 @@ def seeded(test_db, _project1_tables, monkeypatch) -> Dict[str, Any]:
 
     with test_db.get_session() as s:
         s.execute(text(f"DROP VIEW IF EXISTS project1_patch_{FAKE_SHARD_ID}"))
-        for tbl in ("project1_pred_patch_latest", "project1_patch"):
+        s.execute(text(f"DROP VIEW IF EXISTS project1_patch_priority_{FAKE_SHARD_ID}"))
+        for tbl in ("project1_pred_patch_latest", "project1_patch", "project1_patch_priority"):
             s.execute(text(f"DELETE FROM {tbl}"))
         s.execute(text("DELETE FROM label_class WHERE project_id = 1"))
         s.execute(text("DELETE FROM image WHERE project_id = 1"))
@@ -75,13 +84,13 @@ def seeded(test_db, _project1_tables, monkeypatch) -> Dict[str, Any]:
 
 def db_priorities(sm) -> Dict[int, Any]:
     with sm.get_session() as s:
-        return {r.patch_id: r.train_priority for r in s.execute(text("SELECT patch_id, train_priority FROM project1_patch"))}
+        return {r.patch_id: r.train_priority for r in s.execute(text("SELECT patch_id, train_priority FROM project1_patch_priority"))}
 
 
 def set_priorities(sm, values: Dict[int, Any]) -> None:
     with sm.get_session() as s:
         for pid, prio in values.items():
-            s.execute(text("UPDATE project1_patch SET train_priority = :p WHERE patch_id = :i"), {"p": prio, "i": pid})
+            s.execute(text("UPDATE project1_patch_priority SET train_priority = :p WHERE patch_id = :i"), {"p": prio, "i": pid})
 
 
 def make_pool(seeded, pool_size=2048) -> CandidatePool:

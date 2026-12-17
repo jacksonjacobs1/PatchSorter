@@ -245,7 +245,7 @@ def example_project(
     for i in range(5):
         pid = uuid.uuid4()
         patch_uuids.append(pid)
-        PatchStore(1, db_session).bulk_insert(
+        PatchStore(1, db_session).copy_insert(
             [(pid, lc_tumor["label_class_id"], image["image_id"], 2.0, i * 10, i * 10, None, bytes(16))]
         )
 
