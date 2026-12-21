@@ -8,9 +8,8 @@ from sqlalchemy.orm import Session
 import numpy as np
 
 from patchsorter.config.constants import PredPatchSuffix
-from patchsorter.db.grid_index import HierarchicalGridIndexIJPair
-from patchsorter.db.head_client.models import build_table_name, build_pred_table_name, patch_model
-from patchsorter.db.head_client.settings import SettingsStore
+from patchsorter.db.utils import build_local_node_shards_query, build_local_worker_shards_query
+from patchsorter.db.head_client.models import build_table_name, build_pred_table_name, build_priority_table_name, patch_model
 
 
 class PatchStore:
@@ -32,112 +31,50 @@ class PatchStore:
         self._session = session
         self.table_name = build_table_name(project_id)
 
-    def insert(
-        self,
-        patch_uid: int,
-        label_class_id: int,
-        image_id: int,
-        downsample_factor: float,
-        patch_image: bytes,
-        centroid_x: Optional[float] = None,
-        centroid_y: Optional[float] = None,
-        polygon: Optional[str] = None,
-    ) -> int:
-        """Insert a single patch and return the generated ``patch_id``.
+    def get_local_node_shards(self, group_id) -> List[int]:
+        """Return the patch table's Citus shard IDs that reside on the **current node**.
+
+        New rows can be written via a distributed query — the Citus planner
+        decides automatically whether it can run locally using the Citus
+        metadata tables. This method is only needed for read paths (DL
+        training) that must iterate shards local to this node individually.
 
         Args:
-            patch_uid: External integer identifier for the patch.
-            label_class_id: Ground-truth label class for the patch.
-            image_id: Foreign key to the parent image.
-            downsample_factor: Factor (>1) at which the patch was downsampled
-                from the base magnification of the underlying image.
-            patch_image: Raw image bytes (JPEG/PNG/etc.).
-            centroid_x: Optional X pixel coordinate of the patch centroid at
-                base magnification.
-            centroid_y: Optional Y pixel coordinate of the patch centroid at
-                base magnification.
-            polygon: Optional WKT string of the source polygon geometry.  When
-                provided it is stored via ``ST_GeomFromText``.
+            group_id: Citus ``group_id`` identifying the node (typically the
+                node's ``nodeid`` from ``pg_dist_node``).
 
         Returns:
-            The ``patch_id`` assigned by the database.
+            List of numeric Citus shard IDs of ``self.table_name`` placed on
+            the given node.
         """
-        row = self._session.execute(
-            text(
-                f"""
-                INSERT INTO {self.table_name}
-                    (patch_uid, label_class_id, image_id, downsample_factor, centroid_x, centroid_y, polygon, patch_image)
-                VALUES (:patch_uid, :label_class_id, :image_id, :downsample_factor, :centroid_x, :centroid_y,
-                        ST_GeomFromText(:polygon),
-                        :patch_image)
-                RETURNING patch_id
-                """
-            ),
-            {
-                "patch_uid": patch_uid,
-                "label_class_id": label_class_id,
-                "image_id": image_id,
-                "downsample_factor": downsample_factor,
-                "centroid_x": centroid_x,
-                "centroid_y": centroid_y,
-                "polygon": polygon,
-                "patch_image": patch_image,
-            },
-        ).mappings().one()
-        return row["patch_id"]
+        query = build_local_node_shards_query(self.table_name, group_id)
+        rows = self._session.execute(query).fetchall()
+        return [r.shard_id for r in rows]
 
-    def bulk_insert(self, records: List[tuple]) -> int:
-        """Insert multiple patches in a single round-trip.
-
-        Each element of *records* must be a tuple of::
-
-            (patch_uid, label_class_id, image_id, downsample_factor, centroid_x, centroid_y, polygon_wkt_or_none, patch_image)
+    def get_local_worker_shards(self, num_workers: int, worker_rank: int, group_id) -> List[int]:
+        """Return the patch table's Citus shard IDs assigned to a **specific ray train worker**.
 
         Args:
-            records: List of 8-tuples describing the patches to insert.
+            num_workers: Total number of ray train worker processes in the group (Citus worker node).
+            worker_rank: The 0-based rank of the target ray train worker (must be in
+                ``[0, num_workers)``).
+            group_id: Citus ``group_id`` identifying the node (typically the
+                node's ``nodeid`` from ``pg_dist_node``).
 
         Returns:
-            The number of rows inserted (equal to ``len(records)``).
+            List of numeric Citus shard IDs of ``self.table_name`` on the
+            given node, filtered to only shards assigned to the specified
+            worker.
         """
-        if not records:
-            return 0
-        placeholders = ", ".join(
-            [
-                f"(:patch_uid_{i}, :label_class_id_{i}, :image_id_{i}, :downsample_factor_{i}, :centroid_x_{i}, :centroid_y_{i}, "
-                f"ST_GeomFromText(:polygon_{i}), "
-                f":patch_image_{i})"
-                for i in range(len(records))
-            ]
-        )
-        params: Dict[str, Any] = {}
-        for i, (pu, lc, im, df, cx, cy, poly, pi) in enumerate(records):
-            params[f"patch_uid_{i}"] = pu
-            params[f"label_class_id_{i}"] = lc
-            params[f"image_id_{i}"] = im
-            params[f"downsample_factor_{i}"] = df
-            params[f"centroid_x_{i}"] = cx
-            params[f"centroid_y_{i}"] = cy
-            params[f"polygon_{i}"] = poly
-            params[f"patch_image_{i}"] = pi
-
-        self._session.execute(
-            text(
-                f"""
-                INSERT INTO {self.table_name}
-                    (patch_uid, label_class_id, image_id, downsample_factor, centroid_x, centroid_y, polygon, patch_image)
-                VALUES {placeholders}
-                """
-            ),
-            params,
-        )
-        return len(records)
+        query = build_local_worker_shards_query(self.table_name, num_workers, worker_rank, group_id)
+        rows = self._session.execute(query).fetchall()
+        return [r.shard_id for r in rows]
 
     def copy_insert(self, records: List[tuple]) -> int:
         """Insert multiple patches via the psycopg COPY protocol.
 
-        Significantly faster than :meth:`bulk_insert` for large batches because
-        data is streamed to the server in binary rather than sent as SQL
-        parameter lists.
+        Data is streamed to the server via COPY rather than sent as SQL
+        parameter lists, which is much faster for large batches.
 
         Each element of *records* must be a tuple of::
 
@@ -278,6 +215,33 @@ class PatchStore:
             params,
         )
         return result.rowcount
+
+    def update_train_priority(self, updates: List[Tuple[int, float]]) -> int:
+        """Batch-upsert ``train_priority`` into the colocated patch_priority table.
+
+        Kept off the patch table so the patch-shard CM trigger never fires.
+
+        Writes through the logical distributed table, so Citus routes each
+        row to its owning shard via the ``patch_id`` distribution column —
+        callers don't need to know which shard a patch lives on.
+
+        Args:
+            updates: List of ``(patch_id, train_priority)`` tuples.
+
+        Returns:
+            Number of rows written.
+        """
+        if not updates:
+            return 0
+        self._session.execute(
+            text(
+                f"INSERT INTO {build_priority_table_name(self.project_id)} (patch_id, train_priority)"
+                f" VALUES (:patch_id, :train_priority)"
+                f" ON CONFLICT (patch_id) DO UPDATE SET train_priority = EXCLUDED.train_priority"
+            ),
+            [{"patch_id": pid, "train_priority": priority} for pid, priority in updates],
+        )
+        return len(updates)
 
     def bulk_update_labels_by_cells(
         self,
@@ -828,17 +792,19 @@ class PatchStore:
 
 
     def get_patch_by_id(self, patch_id: int) -> Optional[Dict[str, Any]]:
-        """Return a single patch row dict by patch_id, including patch_image.
+        """Return a single patch row dict by ``patch_id``, including ``patch_image``.
+
+        Looks up the patch by its primary key and returns all column values
+        as a dictionary (via SQLAlchemy's ``__dict__`` accessor).  Includes the
+        raw image bytes (``patch_image`` column) in the result.
 
         Args:
-            patch_id: The patch_id to look up.
+            patch_id: The ``patch_id`` primary key to look up.
 
         Returns:
-            A dict with patch columns (including ``patch_image``), or ``None``
-            if no matching row exists.
+            A dict with all patch columns (including ``patch_image``), or
+            ``None`` if no matching row exists.
         """
-
-
         Patch = patch_model(self.project_id)
         row = (
             self._session.query(Patch)
@@ -848,12 +814,17 @@ class PatchStore:
         return row.__dict__ if row else None
 
     def clear_predictions(self) -> None:
-        """Clear all rows from both pred_patch_latest and pred_patch_last for *project_id*.
+        """Remove all prediction rows from ``pred_patch_latest`` and ``pred_patch_last``.
 
-        Used when a user requests to clear model predictions for a project.  This is a
-        more efficient way to clear predictions than deleting rows from the patch table
-        because it does not require any trigger activity or vacuuming of the patch
-        shards.
+        Used when a user clears model predictions for a project.  Truncating
+        the prediction tables directly is more efficient than deleting rows
+        from the patch table because it avoids trigger activity and subsequent
+        VACUUM overhead on the patch shards.
+
+        This operation is irreversible — all prediction data for the project
+        is permanently deleted and cannot be recovered.  After calling this
+        method, the project will have no predictions until new ones are
+        generated by a model inference step.
         """
         self._session.execute(text(f"TRUNCATE TABLE {build_pred_table_name(self.project_id, PredPatchSuffix.LATEST)};"))
         self._session.execute(text(f"TRUNCATE TABLE {build_pred_table_name(self.project_id, PredPatchSuffix.LAST)};"))
